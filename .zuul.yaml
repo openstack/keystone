@@ -69,6 +69,32 @@
         IDP_ID: k2k
 
 - job:
+    name: keystone-tempest-tracing
+    parent: keystone-tempest
+    description: |
+      Run the keystone-tempest-plugin suite with the oslo.middleware
+      OpenTelemetry tracing middleware enabled and verify that keystone
+      traces were exported to the Jaeger backend deployed by
+      devstack-plugin-jaeger.
+    required-projects:
+      - openstack/devstack-plugin-jaeger
+    roles:
+      # Make the verify-tracing-backend role available to the post-run
+      # playbook so it can assert keystone traces landed in Jaeger.
+      - zuul: openstack/devstack-plugin-jaeger
+    post-run: playbooks/keystone-tempest-tracing/post.yaml
+    vars:
+      devstack_localrc:
+        # Enable oslo.middleware OpenTelemetry tracing for keystone and
+        # point it at the Jaeger OTLP endpoint.
+        OSLO_TRACING_SERVICES: keystone
+      devstack_services:
+        # Jaeger all-in-one trace backend (devstack-plugin-jaeger).
+        jaeger: true
+      devstack_plugins:
+        devstack-plugin-jaeger: https://opendev.org/openstack/devstack-plugin-jaeger
+
+- job:
     name: keystone-tempest-ldap-domain-specific-driver
     parent: devstack-tempest
     vars:
@@ -125,6 +151,9 @@
         - keystone-tempest-federation-k2k:
             irrelevant-files: *irrelevant-files
         - keystone-tempest-oidc-federation:
+            irrelevant-files: *irrelevant-files
+        - keystone-tempest-tracing:
+            voting: false
             irrelevant-files: *irrelevant-files
         - keystone-tempest-ldap-domain-specific-driver:
             voting: false
