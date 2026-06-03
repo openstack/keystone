@@ -442,11 +442,85 @@ class DisableInactiveUserTests(test_backend_sql.SqlTests):
             session.add(user_ref)
             return base.filter_user(user_ref.to_dict())
 
+    def _set_user_enabled_null(self, user_id):
+        with sql.session_for_write() as session:
+            user_ref = session.get(model.User, user_id)
+            user_ref._enabled = None
+
+    def test_inactivity_expires_user_with_null_enabled(self):
+        # user with enabled=None should still be subject to
+        # PCI-DSS inactivity expiration. Previously the check
+        # "if self._enabled:" skipped the inactivity block when _enabled was
+        # None, allowing malformed accounts to persist indefinitely.
+        user = PROVIDERS.identity_api.create_user(self.user_dict)
+        # Directly set enabled column to NULL in the database
+        self._set_user_enabled_null(user['id'])
+        # Verify the column is indeed None
+        user_ref = self._get_user_ref(user['id'])
+        self.assertIsNone(user_ref._enabled)
+        # Set last_active_at beyond the inactivity threshold
+        last_active_at = (
+            timeutils.utcnow()
+            - datetime.timedelta(days=self.max_inactive_days + 1)
+        ).date()
+        self._update_user_last_active_at(user['id'], last_active_at)
+        # The hybrid property enabled should check inactivity and auto-disable
+        user = PROVIDERS.identity_api.get_user(user['id'])
+        self.assertFalse(user['enabled'])
+
     def _update_user_last_active_at(self, user_id, last_active_at):
         with sql.session_for_write() as session:
             user_ref = session.get(model.User, user_id)
             user_ref.last_active_at = last_active_at
             return user_ref
+
+
+class EnabledNullNormalisationTest(test_backend_sql.SqlTests):
+    """Tests that enabled=None from API is normalized before reaching DB."""
+
+    def setUp(self):
+        super().setUp()
+        self.user_dict = {
+            'name': uuid.uuid4().hex,
+            'domain_id': CONF.identity.default_domain_id,
+            'enabled': True,
+            'password': uuid.uuid4().hex,
+        }
+
+    def test_create_user_with_enabled_null_defaults_to_true(self):
+        # When the API receives enabled=null it should normalize to True
+        # rather than persisting NULL in the database
+        user_dict = dict(self.user_dict, enabled=None)
+        user = PROVIDERS.identity_api.create_user(user_dict)
+        self.assertTrue(user['enabled'])
+
+    def test_update_user_with_enabled_null_preserves_existing_value(self):
+        # When updating user with enabled=null, the existing value should
+        # be preserved rather than being overwritten to NULL
+        user = PROVIDERS.identity_api.create_user(self.user_dict)
+
+        # Update enabled=None when currently True - should stay True
+        PROVIDERS.identity_api.update_user(user['id'], {'enabled': None})
+        PROVIDERS.identity_api.get_user.invalidate(
+            PROVIDERS.identity_api, user['id']
+        )
+        updated = PROVIDERS.identity_api.get_user(user['id'])
+        self.assertTrue(updated['enabled'])
+
+        # Disable user, then update enabled=None - should stay False
+        PROVIDERS.identity_api.update_user(user['id'], {'enabled': False})
+        PROVIDERS.identity_api.get_user.invalidate(
+            PROVIDERS.identity_api, user['id']
+        )
+        updated = PROVIDERS.identity_api.get_user(user['id'])
+        self.assertFalse(updated['enabled'])
+
+        PROVIDERS.identity_api.update_user(user['id'], {'enabled': None})
+        PROVIDERS.identity_api.get_user.invalidate(
+            PROVIDERS.identity_api, user['id']
+        )
+        updated = PROVIDERS.identity_api.get_user(user['id'])
+        self.assertFalse(updated['enabled'])
 
 
 class PasswordHistoryValidationTests(test_backend_sql.SqlTests):
