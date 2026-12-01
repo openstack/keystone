@@ -468,7 +468,7 @@ class TokenModel:
         return roles
 
     def _validate_token_resources(self):
-        if self.project and not self.project.get('enabled'):
+        if self.project and not self.project.get('enabled', False):
             msg = (
                 f'Unable to validate token because project {self.project_id} is '
                 'disabled'
@@ -478,7 +478,7 @@ class TokenModel:
             ) % {'id': self.project_id}
             LOG.warning(msg)
             raise exception.ProjectNotFound(tr_msg)
-        if self.project and not self.project_domain.get('enabled'):
+        if self.project and not self.project_domain.get('enabled', False):
             msg = (
                 'Unable to validate token because domain {id} is disabled'
             ).format(id=self.project_domain['id'])
@@ -510,7 +510,7 @@ class TokenModel:
             except AssertionError:
                 raise exception.Forbidden(_('Trustor is disabled.'))
 
-        if not self.user_domain.get('enabled'):
+        if not self.user_domain.get('enabled', False):
             msg = (
                 'Unable to validate token because domain {id} is disabled'
             ).format(id=self.user_domain['id'])

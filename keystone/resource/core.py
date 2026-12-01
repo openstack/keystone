@@ -168,7 +168,7 @@ class Manager(manager.Manager):
             parent_ref = self.get_project(parent_id)
             parents_list.append(parent_ref)
             for ref in parents_list:
-                if not ref.get('enabled', True):
+                if not ref.get('enabled', False):
                     raise exception.ValidationError(
                         message=_(
                             'cannot create a project in a '
@@ -226,7 +226,8 @@ class Manager(manager.Manager):
                 'Project', project['name']
             )
 
-        project.setdefault('enabled', True)
+        if project.get('enabled') is None:
+            project['enabled'] = True
         project['name'] = project['name'].strip()
         project.setdefault('description', '')
 
@@ -277,7 +278,7 @@ class Manager(manager.Manager):
         """
         if domain is None:
             domain = self.get_domain(domain_id)
-        if not domain.get('enabled', True):
+        if not domain.get('enabled', False):
             raise AssertionError(_('Domain is disabled: %s') % domain_id)
 
     def assert_domain_not_federated(self, domain_id, domain):
@@ -312,13 +313,13 @@ class Manager(manager.Manager):
         # sure the domain itself is not disabled
         if project['domain_id']:
             self.assert_domain_enabled(domain_id=project['domain_id'])
-        if not project.get('enabled', True):
+        if not project.get('enabled', False):
             raise AssertionError(_('Project is disabled: %s') % project_id)
 
     def _assert_all_parents_are_enabled(self, project_id):
         parents_list = self.list_project_parents(project_id)
         for project in parents_list:
-            if not project.get('enabled', True):
+            if not project.get('enabled', False):
                 raise exception.ForbiddenNotSecurity(
                     _('Cannot enable project %s since it has disabled parents')
                     % project_id
@@ -332,7 +333,9 @@ class Manager(manager.Manager):
     def _check_whole_subtree_is_disabled(self, project_id, subtree_list=None):
         if not subtree_list:
             subtree_list = self.list_projects_in_subtree(project_id)
-        subtree_enabled = [ref.get('enabled', True) for ref in subtree_list]
+        subtree_enabled = [
+            ref.get('enabled') is not False for ref in subtree_list
+        ]
         return not any(subtree_enabled)
 
     def _update_project(
@@ -342,6 +345,10 @@ class Manager(manager.Manager):
         original_project = self.driver.get_project(project_id)
         project = project.copy()
         self._require_matching_domain_id(project, original_project)
+
+        if 'enabled' in project and project['enabled'] is None:
+            # Treat enabled=None as "not specified" - preserve existing value
+            del project['enabled']
 
         if original_project['is_domain']:
             # prevent updates to immutable domains
@@ -393,8 +400,8 @@ class Manager(manager.Manager):
                 message=_('Update of `is_domain` is not allowed.')
             )
 
-        original_project_enabled = original_project.get('enabled', True)
-        project_enabled = project.get('enabled', True)
+        original_project_enabled = original_project.get('enabled') is True
+        project_enabled = project.get('enabled', original_project_enabled)
         if not original_project_enabled and project_enabled:
             self._assert_all_parents_are_enabled(project_id)
         if original_project_enabled and not project_enabled:

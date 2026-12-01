@@ -1,0 +1,14 @@
+---
+security:
+  - |
+    Improper handling of the null values for user.enabled and project.enabled
+    flag led to bypass of the PCI-DSS access expiration requirements and
+    other unpredictable errors. Some paths of the project.enabled handling
+    were fail-closed, some were fail-open. They are now aligned to be fail-closed
+    consistently. For the user.enabled the fail-open behavior is preserved to
+    keep the backwards compatibility, but now enforces the PCI-DSS checks.
+fixes:
+  - |
+    Fixes the PCI-DSS user access expiration when user.enabled property was NULL.
+    Enforce default (true for user, false for project) values when values are
+    inserted or updated to keep the consistent and backwards-compatible behavior.

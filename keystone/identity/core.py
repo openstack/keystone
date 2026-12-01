@@ -1155,7 +1155,8 @@ class Manager(manager.Manager):
         if 'password' in user:
             validators.validate_password(user['password'])
         user['name'] = user['name'].strip()
-        user.setdefault('enabled', True)
+        if user.get('enabled') is None:
+            user['enabled'] = True
         domain_id = user['domain_id']
         PROVIDERS.resource_api.get_domain(domain_id)
 
@@ -1201,7 +1202,7 @@ class Manager(manager.Manager):
         if user is None:
             user = self.get_user(user_id)
         PROVIDERS.resource_api.assert_domain_enabled(user['domain_id'])
-        if not user.get('enabled', True):
+        if not user.get('enabled'):
             raise AssertionError(_('User is disabled: %s') % user_id)
 
     @domains_configured
@@ -1343,6 +1344,9 @@ class Manager(manager.Manager):
         old_user_ref = self.get_user(user_id)
         user = user_ref.copy()
         self._require_matching_domain_id(user, old_user_ref)
+        if 'enabled' in user and user['enabled'] is None:
+            # Treat enabled=None as "not specified" - preserve existing value
+            del user['enabled']
         if 'password' in user:
             validators.validate_password(user['password'])
         if 'name' in user:
@@ -1372,9 +1376,18 @@ class Manager(manager.Manager):
 
         notifications.Audit.updated(self._USER, user_id, initiator)
 
-        enabled_change = (user.get('enabled') is False) and user[
-            'enabled'
-        ] != old_user_ref.get('enabled')
+        # Compare effective enabled status. Since user.enabled=None is treated
+        # as enabled (fail-open), we must compare the effective boolean rather
+        # than the raw DB value. Note: normalization above deleted the key when
+        # enabled=None was sent, so user.get('enabled') returns None (key
+        # absent). In that case the effective status is unchanged — use the old
+        # value to avoid spurious cache invalidation.
+        old_effective_enabled = old_user_ref.get('enabled') is not False
+        if 'enabled' in user:
+            new_effective_enabled = user.get('enabled') is not False
+        else:
+            new_effective_enabled = old_effective_enabled
+        enabled_change = old_effective_enabled != new_effective_enabled
         if enabled_change or user.get('password') is not None:
             self._persist_revocation_event_for_user(user_id)
             reason = (

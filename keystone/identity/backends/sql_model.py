@@ -216,7 +216,7 @@ class User(sql.ModelBase, sql.ModelDictMixinWithExtras):
     @hybrid_property
     def enabled(self):
         """Return whether user is enabled or not."""
-        if self._enabled:
+        if self._enabled is not False:
             max_days = (
                 CONF.security_compliance.disable_user_account_days_inactive
             )

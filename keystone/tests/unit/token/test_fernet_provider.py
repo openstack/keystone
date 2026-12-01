@@ -24,11 +24,14 @@ from oslo_utils import timeutils
 from keystone import auth
 from keystone.common import fernet_utils
 from keystone.common import provider_api
+from keystone.common import sql
 from keystone.common import utils
 import keystone.conf
 from keystone import exception
 from keystone.federation import constants as federation_constants
+from keystone.identity.backends import sql_model as identity_model
 from keystone.models import token_model
+from keystone.resource.backends import sql_model as resource_model
 from keystone.tests import unit
 from keystone.tests.unit import default_fixtures
 from keystone.tests.unit import ksfixtures
@@ -279,6 +282,136 @@ class TestValidate(unit.TestCase):
             PROVIDERS.token_provider_api.validate_token,
             token_id,
         )
+
+    def test_validate_token_with_null_enabled_project(self):
+        # Regression test: token scoped to a project with enabled=None should
+        # fail validation (fail-closed). Previously `not self.project.get('enabled')`
+        # evaluated True for None, raising ProjectNotFound (also blocked).
+        # After fix, `not ...get('enabled', False)` is consistent and explicit.
+
+        domain_ref = unit.new_domain_ref()
+        domain_ref = PROVIDERS.resource_api.create_domain(
+            domain_ref['id'], domain_ref
+        )
+
+        project_ref = unit.new_project_ref(domain_id=domain_ref['id'])
+        project_ref = PROVIDERS.resource_api.create_project(
+            project_ref['id'], project_ref
+        )
+
+        user_ref = unit.new_user_ref(domain_id=domain_ref['id'])
+        user_ref = PROVIDERS.identity_api.create_user(user_ref)
+
+        role_ref = unit.new_role_ref()
+        role_ref = PROVIDERS.role_api.create_role(role_ref['id'], role_ref)
+
+        PROVIDERS.assignment_api.create_grant(
+            role_ref['id'],
+            user_id=user_ref['id'],
+            project_id=project_ref['id'],
+        )
+
+        # Set project enabled column to NULL in the database
+        with sql.session_for_write() as session:
+            project_obj = session.get(
+                resource_model.Project, project_ref['id']
+            )
+            project_obj.enabled = None
+
+        # Invalidate the cached project data so validation fetches fresh data
+        PROVIDERS.resource_api.get_project.invalidate(
+            PROVIDERS.resource_api, project_ref['id']
+        )
+
+        # Token validation should fail (enabled=None means disabled - fail-closed)
+        self.assertRaises(
+            exception.ProjectNotFound,
+            PROVIDERS.token_provider_api.issue_token,
+            user_ref['id'],
+            ['password'],
+            project_id=project_ref['id'],
+        )
+
+    def test_validate_token_with_null_enabled_user(self):
+        # Regression test: token re-validation with user.enabled=None should
+        # succeed. Previously `not user.get('enabled')` evaluated True for None,
+        # raising UserDisabled.
+
+        domain_ref = unit.new_domain_ref()
+        domain_ref = PROVIDERS.resource_api.create_domain(
+            domain_ref['id'], domain_ref
+        )
+
+        user_ref = unit.new_user_ref(domain_id=domain_ref['id'])
+        user_ref = PROVIDERS.identity_api.create_user(user_ref)
+
+        method_names = ['password']
+        token = PROVIDERS.token_provider_api.issue_token(
+            user_ref['id'], method_names
+        )
+
+        # Set user enabled column to NULL in the database
+        with sql.session_for_write() as session:
+            user_obj = session.get(identity_model.User, user_ref['id'])
+            user_obj._enabled = None
+
+        # Token validation should succeed (enabled=None means enabled)
+        token = PROVIDERS.token_provider_api.validate_token(token.id)
+        self.assertEqual(user_ref['id'], token.user_id)
+
+    @mock.patch('keystone.notifications.invalidate_token_cache_notification')
+    def test_update_user_enabled_none_to_true_no_cache_invalidation(
+        self, mock_cache_notification
+    ):
+        # Updating user.enabled from None to True should NOT invalidate
+        # token cache, because both are effectively "enabled" (no status
+        # change).
+        domain_ref = unit.new_domain_ref()
+        domain_ref = PROVIDERS.resource_api.create_domain(
+            domain_ref['id'], domain_ref
+        )
+
+        user_ref = unit.new_user_ref(domain_id=domain_ref['id'])
+        user_ref = PROVIDERS.identity_api.create_user(user_ref)
+
+        # Disable user first
+        PROVIDERS.identity_api.update_user(user_ref['id'], {'enabled': False})
+
+        # Invalidate cache so update_user reads fresh data
+        PROVIDERS.identity_api.get_user.invalidate(
+            PROVIDERS.identity_api, user_ref['id']
+        )
+
+        # Set enabled to NULL in database, then update via API
+        with sql.session_for_write() as session:
+            user_obj = session.get(identity_model.User, user_ref['id'])
+            user_obj._enabled = None
+
+        PROVIDERS.identity_api.get_user.invalidate(
+            PROVIDERS.identity_api, user_ref['id']
+        )
+
+        # Now update from None to True -- effective status is the same,
+        # should NOT trigger cache invalidation
+        mock_cache_notification.reset_mock()
+        PROVIDERS.identity_api.update_user(user_ref['id'], {'enabled': True})
+        mock_cache_notification.assert_not_called()
+
+    @mock.patch('keystone.notifications.invalidate_token_cache_notification')
+    def test_update_user_enabled_true_to_false_invalidates_cache(
+        self, mock_cache_notification
+    ):
+        # Verify that enabled True -> False still triggers cache invalidation
+        domain_ref = unit.new_domain_ref()
+        domain_ref = PROVIDERS.resource_api.create_domain(
+            domain_ref['id'], domain_ref
+        )
+
+        user_ref = unit.new_user_ref(domain_id=domain_ref['id'])
+        user_ref = PROVIDERS.identity_api.create_user(user_ref)
+
+        PROVIDERS.identity_api.update_user(user_ref['id'], {'enabled': False})
+        mock_cache_notification.assert_called_once()
 
 
 class TestValidateWithoutCache(TestValidate):

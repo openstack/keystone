@@ -18,8 +18,10 @@ from oslo_config import cfg
 from testtools import matchers
 
 from keystone.common import provider_api
+from keystone.common import sql
 import keystone.conf
 from keystone import exception
+from keystone.resource.backends import sql_model as resource_model
 from keystone.tests import unit
 from keystone.tests.unit import default_fixtures
 from keystone.tests.unit.ksfixtures import database
@@ -897,3 +899,128 @@ class DomainConfigTests:
             'security_compliance', 'password_regex'
         )
         self.assertEqual(option_dict, expected_dict)
+
+
+class SubtreeNullEnabledTest(unit.SQLDriverOverrides, unit.TestCase):
+    """Tests for project subtree enabled=None behavior.
+
+    The `enabled` column on the project table is nullable. When enabled=None,
+    it is treated as not explicitly disabled (fail-closed), preventing parent
+    disable/delete on children with uncertain state.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.useFixture(database.Database())
+        self.load_backends()
+        PROVIDERS.resource_api.create_domain(
+            default_fixtures.ROOT_DOMAIN['id'], default_fixtures.ROOT_DOMAIN
+        )
+
+    def test_subtree_with_null_enabled(self):
+        # Treats enabled=None as not-explicitly-disabled (fail-closed).
+        # _check_whole_subtree_is_disabled returns False when any child has
+        # enabled=None, so the parent's subtree is "not all disabled".
+
+        parent = unit.new_project_ref(is_domain=True)
+        PROVIDERS.resource_api.create_domain(parent['id'], parent)
+
+        child = unit.new_project_ref(domain_id=parent['id'])
+        PROVIDERS.resource_api.create_project(child['id'], child)
+
+        # Directly set enabled column to NULL in the database
+        with sql.session_for_write() as session:
+            project_ref = session.get(resource_model.Project, child['id'])
+            project_ref.enabled = None
+
+        # Verify the column is indeed None
+        with sql.session_for_read() as session:
+            project_ref = session.get(resource_model.Project, child['id'])
+            self.assertIsNone(project_ref.enabled)
+
+        # _check_whole_subtree_is_disabled returns False because
+        # enabled=None is treated as not-explicitly-disabled
+        result = PROVIDERS.resource_api._check_whole_subtree_is_disabled(
+            parent['id']
+        )
+        self.assertFalse(result)
+
+    def test_null_enabled_child_blocks_parent_disable(self):
+        # Integration test: attempting to disable a parent project that has
+        # children with enabled=None should raise ForbiddenNotSecurity,
+        # because the subtree is not confirmed as all disabled.
+        # Create a domain first to serve as the domain for our projects
+        domain = unit.new_project_ref(is_domain=True)
+        PROVIDERS.resource_api.create_domain(domain['id'], domain)
+
+        parent = unit.new_project_ref(domain_id=domain['id'], is_domain=False)
+        PROVIDERS.resource_api.create_project(parent['id'], parent)
+
+        child = unit.new_project_ref(
+            domain_id=domain['id'], parent_id=parent['id']
+        )
+        PROVIDERS.resource_api.create_project(child['id'], child)
+
+        # Directly set child.enabled to NULL
+        with sql.session_for_write() as session:
+            project_ref = session.get(resource_model.Project, child['id'])
+            project_ref.enabled = None
+
+        # Attempting to disable the parent should raise ForbiddenNotSecurity
+        PROVIDERS.resource_api.get_project.invalidate(
+            PROVIDERS.resource_api, parent['id']
+        )
+        self.assertRaises(
+            exception.ForbiddenNotSecurity,
+            PROVIDERS.resource_api.update_project,
+            parent['id'],
+            {'enabled': False},
+        )
+
+
+class EnabledNullNormalisationTest(unit.SQLDriverOverrides, unit.TestCase):
+    """Tests that enabled=None from API is normalized before reaching DB."""
+
+    def setUp(self):
+        super().setUp()
+        self.useFixture(database.Database())
+        self.load_backends()
+        # Create root domain for the test
+        PROVIDERS.resource_api.create_domain(
+            default_fixtures.ROOT_DOMAIN['id'], default_fixtures.ROOT_DOMAIN
+        )
+        # Create a domain to use as parent for our projects
+        domain = unit.new_project_ref(is_domain=True)
+        PROVIDERS.resource_api.create_domain(domain['id'], domain)
+        self.domain_id = domain['id']
+
+    def test_create_project_with_enabled_null_defaults_to_true(self):
+        # When the API receives enabled=null it should normalize to True
+        # rather than persisting NULL in the database
+        project = unit.new_project_ref(domain_id=self.domain_id, enabled=None)
+        project = PROVIDERS.resource_api.create_project(project['id'], project)
+        self.assertTrue(project['enabled'])
+
+    def test_update_project_with_enabled_null_preserves_existing_value(self):
+        # When updating project with enabled=null, the existing value should
+        # be preserved rather than being overwritten to NULL
+        project = unit.new_project_ref(domain_id=self.domain_id)
+        project = PROVIDERS.resource_api.create_project(project['id'], project)
+
+        # Update enabled=None when currently True - should stay True
+        PROVIDERS.resource_api.update_project(project['id'], {'enabled': None})
+        PROVIDERS.resource_api.get_project.invalidate(
+            PROVIDERS.resource_api, project['id']
+        )
+        updated = PROVIDERS.resource_api.get_project(project['id'])
+        self.assertTrue(updated['enabled'])
+
+        # Disable project, then update enabled=None - should stay False
+        PROVIDERS.resource_api.update_project(
+            project['id'], {'enabled': False}
+        )
+        PROVIDERS.resource_api.get_project.invalidate(
+            PROVIDERS.resource_api, project['id']
+        )
+        updated = PROVIDERS.resource_api.get_project(project['id'])
+        self.assertFalse(updated['enabled'])
