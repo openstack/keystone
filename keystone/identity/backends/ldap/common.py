@@ -155,6 +155,49 @@ def ldap2py(val):
     return utf8_decode(val)
 
 
+# Attributes that Active Directory stores as a binary GUID (octet string).
+GUID_ATTRIBUTES = frozenset(['objectguid'])
+_GUID_BYTE_LENGTH = 16
+
+
+def is_guid_attribute(attr_name):
+    """Return True if the attribute holds a binary GUID."""
+    return bool(attr_name) and attr_name.lower() in GUID_ATTRIBUTES
+
+
+def guid2py(val):
+    """Convert a binary GUID to its canonical string form.
+
+    Active Directory transmits ``objectGUID`` as a 16 byte octet string in
+    little-endian GUID layout. It is converted explicitly instead of relying
+    on the UTF-8 fallback in :func:`utf8_decode`, because some GUIDs happen
+    to be valid UTF-8 and would otherwise be decoded into a garbage string.
+
+    :param val: value returned by LDAP
+    :returns: GUID as string, e.g. ``7452d8dd-5dee-4162-8e28-e3390be1f8e8``
+    """
+    if isinstance(val, bytes) and len(val) == _GUID_BYTE_LENGTH:
+        return str(uuid.UUID(bytes_le=val))
+    return ldap2py(val)
+
+
+def guid_filter_value(value):
+    """Return a GUID string as an escaped LDAP filter assertion value.
+
+    Active Directory only matches ``objectGUID`` against the binary value,
+    so every byte is escaped as ``\\xx``. Values that are not a valid UUID
+    are escaped as regular strings and will simply not match.
+
+    :param value: GUID in string form
+    :returns: escaped filter value
+    """
+    try:
+        raw = uuid.UUID(str(value)).bytes_le
+    except ValueError:
+        return ldap.filter.escape_filter_chars(str(value))
+    return ''.join(f'\\{byte:02x}' for byte in raw)
+
+
 def convert_ldap_result(ldap_result):
     """Convert LDAP search result to Python types used by OpenStack.
 
@@ -184,8 +227,13 @@ def convert_ldap_result(ldap_result):
             continue
 
         for kind, values in attrs.items():
+            if is_guid_attribute(kind):
+                val2py = guid2py
+            elif kind == 'enabled':
+                val2py = enabled2py
+            else:
+                val2py = ldap2py
             try:
-                val2py = enabled2py if kind == 'enabled' else ldap2py
                 ldap_attrs[kind] = [val2py(x) for x in values]
             except UnicodeDecodeError:
                 LOG.debug('Unable to decode value for attribute %s', kind)
@@ -1592,17 +1640,27 @@ class BaseLdap:
         except ldap.SERVER_DOWN:
             raise exception.LDAPServerConnectionError(url=self.LDAP_URL)
 
+    def _id_filter_value(self, object_id):
+        """Return the object ID escaped for use in a search filter."""
+        if is_guid_attribute(self.id_attr):
+            return guid_filter_value(object_id)
+        return ldap.filter.escape_filter_chars(str(object_id))
+
     def _id_to_dn_string(self, object_id):
         return f'{self.id_attr}={ldap.dn.escape_dn_chars(str(object_id))},{self.tree_dn}'
 
     def _id_to_dn(self, object_id):
-        if self.LDAP_SCOPE == ldap.SCOPE_ONELEVEL:
+        # NOTE: A GUID is never part of the DN, so the DN cannot be built
+        # from the ID and has to be looked up even with a one level scope.
+        if self.LDAP_SCOPE == ldap.SCOPE_ONELEVEL and not is_guid_attribute(
+            self.id_attr
+        ):
             return self._id_to_dn_string(object_id)
         with self.get_connection() as conn:
             search_result = conn.search_s(
                 self.tree_dn,
                 self.LDAP_SCOPE,
-                f'(&({self.id_attr}={ldap.filter.escape_filter_chars(str(object_id))})(objectclass={self.object_class}))',
+                f'(&({self.id_attr}={self._id_filter_value(object_id)})(objectclass={self.object_class}))',
                 attrlist=DN_ONLY,
             )
         if search_result:
@@ -1819,7 +1877,7 @@ class BaseLdap:
         query = (
             '(&({id_attr}={id}){filter}(objectClass={object_class}))'.format(
                 id_attr=self.id_attr,
-                id=ldap.filter.escape_filter_chars(str(object_id)),
+                id=self._id_filter_value(object_id),
                 filter=ldap_filter or self.ldap_filter or '',
                 object_class=self.object_class,
             )

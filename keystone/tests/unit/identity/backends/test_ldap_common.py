@@ -24,6 +24,7 @@ from keystone.common import provider_api
 import keystone.conf
 from keystone import exception as ks_exception
 from keystone.identity.backends.ldap import common as common_ldap
+from keystone.identity.backends.ldap import core as ldap_core
 from keystone.tests import unit
 from keystone.tests.unit import default_fixtures
 from keystone.tests.unit import fakeldap
@@ -865,6 +866,140 @@ class CommonLdapTestCase(unit.BaseTestCase):
         py_result = common_ldap.convert_ldap_result(results)
         exp_object_guid = '7452d8dd-5dee-4162-8e28-e3390be1f8e8'
         self.assertEqual(exp_object_guid, py_result[0][1]['objectGUID'][0])
+
+    def test_object_guid_that_is_valid_utf8_is_converted(self):
+        # Some GUIDs happen to be valid UTF-8. They must still be converted
+        # to a GUID string and not be decoded as text.
+        raw = b'0123456789abcdef'
+        results = [
+            (
+                'cn=alice,dc=example,dc=com',
+                {'objectGUID': [raw], 'description': [raw]},
+            )
+        ]
+        py_result = common_ldap.convert_ldap_result(results)
+        self.assertEqual(
+            str(uuid.UUID(bytes_le=raw)), py_result[0][1]['objectGUID'][0]
+        )
+        # Other attributes with the same value are still decoded as text.
+        self.assertEqual('0123456789abcdef', py_result[0][1]['description'][0])
+
+    def test_object_guid_attribute_name_is_case_insensitive(self):
+        guid = uuid.uuid4()
+        results = [
+            ('cn=alice,dc=example,dc=com', {'objectguid': [guid.bytes_le]})
+        ]
+        py_result = common_ldap.convert_ldap_result(results)
+        self.assertEqual(str(guid), py_result[0][1]['objectguid'][0])
+
+    def test_object_guid_with_invalid_length_is_ignored(self):
+        results = [
+            (
+                'cn=alice,dc=example,dc=com',
+                {'objectGUID': [b'\xff\x00\xff'], 'cn': ['alice']},
+            )
+        ]
+        py_result = common_ldap.convert_ldap_result(results)
+        # The value can neither be converted to a GUID nor decoded as text,
+        # so it is dropped instead of failing the whole request.
+        self.assertNotIn('objectGUID', py_result[0][1])
+        self.assertEqual('alice', py_result[0][1]['cn'][0])
+
+    def test_object_guid_string_value_is_kept(self):
+        guid = str(uuid.uuid4())
+        results = [('cn=alice,dc=example,dc=com', {'objectGUID': [guid]})]
+        py_result = common_ldap.convert_ldap_result(results)
+        self.assertEqual(guid, py_result[0][1]['objectGUID'][0])
+
+    def test_guid_filter_value(self):
+        guid = '7452d8dd-5dee-4162-8e28-e3390be1f8e8'
+        expected = r'\dd\d8\52\74\ee\5d\62\41\8e\28\e3\39\0b\e1\f8\e8'
+        self.assertEqual(expected, common_ldap.guid_filter_value(guid))
+        self.assertEqual(expected, common_ldap.guid_filter_value(guid.upper()))
+
+    def test_guid_filter_value_round_trip(self):
+        guid = uuid.uuid4()
+        escaped = common_ldap.guid_filter_value(str(guid))
+        raw = bytes.fromhex(escaped.replace('\\', ''))
+        self.assertEqual(guid.bytes_le, raw)
+
+    def test_guid_filter_value_for_invalid_guid_is_escaped(self):
+        self.assertEqual(
+            r'not-a-guid\2a', common_ldap.guid_filter_value('not-a-guid*')
+        )
+
+
+class LDAPObjectGUIDIdTest(unit.BaseTestCase):
+    """Test using Active Directory's binary objectGUID as ID attribute."""
+
+    GUID = '7452d8dd-5dee-4162-8e28-e3390be1f8e8'
+    ESCAPED_GUID = r'\dd\d8\52\74\ee\5d\62\41\8e\28\e3\39\0b\e1\f8\e8'
+    USER_DN = 'CN=Alice,OU=Users,DC=example,DC=com'
+
+    def setUp(self):
+        super().setUp()
+        self.config_fixture = self.useFixture(config_fixture.Config(CONF))
+        self.config_fixture.config(
+            group='ldap',
+            user_tree_dn='OU=Users,DC=example,DC=com',
+            user_objectclass='user',
+            user_id_attribute='objectGUID',
+            user_name_attribute='sAMAccountName',
+            query_scope='one',
+        )
+        self.user_api = ldap_core.UserApi(self.config_fixture.conf)
+        get_conn = self.useFixture(
+            fixtures.MockPatchObject(self.user_api, 'get_connection')
+        ).mock
+        self.conn = get_conn.return_value.__enter__.return_value
+
+    def _search_filter(self):
+        self.assertEqual(1, self.conn.search_s.call_count)
+        return self.conn.search_s.call_args[0][2]
+
+    def test_id_filter_value(self):
+        self.assertEqual(
+            self.ESCAPED_GUID, self.user_api._id_filter_value(self.GUID)
+        )
+
+    def test_id_filter_value_for_regular_id_attribute(self):
+        self.user_api.id_attr = 'cn'
+        self.assertEqual(self.GUID, self.user_api._id_filter_value(self.GUID))
+        self.assertEqual(r'a\2ab', self.user_api._id_filter_value('a*b'))
+
+    def test_id_to_dn_searches_for_guid_with_one_level_scope(self):
+        self.conn.search_s.return_value = [(self.USER_DN, {})]
+
+        self.assertEqual(self.USER_DN, self.user_api._id_to_dn(self.GUID))
+        self.assertEqual(
+            f'(&(objectGUID={self.ESCAPED_GUID})(objectclass=user))',
+            self._search_filter(),
+        )
+
+    def test_id_to_dn_with_one_level_scope_for_regular_id_attribute(self):
+        self.user_api.id_attr = 'cn'
+
+        self.assertEqual(
+            'cn=alice,OU=Users,DC=example,DC=com',
+            self.user_api._id_to_dn('alice'),
+        )
+        self.conn.search_s.assert_not_called()
+
+    def test_get_uses_binary_guid_filter(self):
+        self.conn.search_s.return_value = [
+            (
+                self.USER_DN,
+                {'objectGUID': [self.GUID], 'sAMAccountName': ['alice']},
+            )
+        ]
+
+        user = self.user_api.get(self.GUID)
+
+        self.assertEqual(self.GUID, user['id'])
+        self.assertEqual('alice', user['name'])
+        self.assertIn(
+            f'(objectGUID={self.ESCAPED_GUID})', self._search_filter()
+        )
 
 
 class LDAPFilterQueryCompositionTest(unit.BaseTestCase):

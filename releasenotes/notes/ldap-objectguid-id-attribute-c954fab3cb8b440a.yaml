@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    [`bug 1889936 <https://bugs.launchpad.net/keystone/+bug/1889936>`_]
+    Using Active Directory's binary ``objectGUID`` as ``user_id_attribute``
+    or ``group_id_attribute`` now works for lookups by ID. Previously only
+    the conversion of the returned value was handled, while searches for a
+    user or group by its ID sent the GUID as a string and never matched.
+    The GUID is now escaped in its binary form in search filters, and the
+    DN of an object is looked up instead of being built from the ID, also
+    with ``query_scope = one``. The value returned by LDAP is now always
+    converted explicitly, so GUIDs that happen to be valid UTF-8 no longer
+    produce a wrong ID.
