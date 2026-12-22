@@ -17,6 +17,7 @@ from oslo_config import cfg
 from oslo_log import log
 import oslo_messaging
 from oslo_middleware import cors
+from oslo_middleware import tracing
 from osprofiler import opts as profiler
 
 from keystone.conf import api
@@ -156,6 +157,8 @@ def set_external_opts_defaults():
         ],
         allow_methods=['GET', 'PUT', 'POST', 'DELETE', 'PATCH'],
     )
+
+    tracing.set_defaults(service_name='keystone')
 
     # configure OSprofiler options
     profiler.set_defaults(CONF, enabled=False, trace_sqlalchemy=False)
