@@ -46,6 +46,10 @@ class RoleInferencesResource(flask_restful.Resource):
         for ref in refs:
             implied_role_id = ref['implied_role_id']
             prior_role_id = ref['prior_role_id']
+            # The rules and the roles are read separately, so a role may
+            # have been deleted in between, together with its rules.
+            if not {prior_role_id, implied_role_id} <= role_dict.keys():
+                continue
             implied = rules.get(prior_role_id, [])
             implied.append(
                 shared.build_implied_role_response_data(

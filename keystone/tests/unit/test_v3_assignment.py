@@ -13,6 +13,7 @@
 import datetime
 import http.client
 import random
+from unittest import mock
 import uuid
 
 import freezegun
@@ -3223,6 +3224,27 @@ class ImpliedRolesTests(
 
         self._delete_implied_role(self.prior, self.implied2)
         self._assert_one_role_implied()
+
+    def test_list_rules_skips_role_deleted_concurrently(self):
+        self._setup_prior_two_implied()
+        list_roles = PROVIDERS.role_api.list_roles
+
+        # A role deleted after the rules have been read is not in the list
+        # of roles anymore, whichever side of a rule it is on.
+        for deleted, implied_ids in (
+            (self.implied2, [[self.implied1['id']]]),
+            (self.prior, []),
+        ):
+            roles = [r for r in list_roles() if r['id'] != deleted['id']]
+            with mock.patch.object(
+                PROVIDERS.role_api, 'list_roles', return_value=roles
+            ):
+                rules = self.get('/role_inferences').result['role_inferences']
+
+            self.assertEqual(
+                implied_ids,
+                [[i['id'] for i in rule['implies']] for rule in rules],
+            )
 
     def _create_three_roles(self):
         self.role_list = []

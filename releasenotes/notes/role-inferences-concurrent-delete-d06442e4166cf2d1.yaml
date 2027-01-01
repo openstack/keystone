@@ -1,0 +1,6 @@
+---
+fixes:
+  - |
+    ``GET /v3/role_inferences`` no longer fails with an internal server error
+    when a role that is part of an inference rule is deleted while the request
+    is being processed.
